@@ -4,8 +4,9 @@ import os
 from contextlib import asynccontextmanager
 
 import pandas as pd
-from fastapi import FastAPI, Request
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, ValidationError
 
 from predict import ClimateRiskModel
 
@@ -95,3 +96,28 @@ def predict_batch(records: list[ClimateRecord], request: Request):
         )
         for row in results.itertuples()
     ]
+
+
+@app.post("/predict/csv")
+def predict_csv(file: UploadFile, request: Request):
+    frame = pd.read_csv(file.file)
+    if frame.empty:
+        raise HTTPException(status_code=400, detail="The file has no rows.")
+
+    missing = [name for name in ClimateRecord.model_fields if name not in frame.columns]
+    if missing:
+        raise HTTPException(status_code=422, detail=f"Missing columns: {missing}")
+
+    rows = frame.astype(object).where(pd.notna(frame), None).to_dict(orient="records")
+    try:
+        records = [ClimateRecord(**row) for row in rows]
+    except ValidationError as error:
+        raise HTTPException(status_code=422, detail=error.errors()[:20])
+
+    frame_in = pd.DataFrame([record.model_dump() for record in records])
+    results = request.app.state.model.predict(frame_in)
+    return Response(
+        content=results.to_csv(index=False),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=predictions.csv"},
+    )

@@ -3,6 +3,7 @@
 These use one synthetic record, so they don't need the data folder.
 Run from the repo root with: python -m pytest tests
 """
+import pandas as pd
 from fastapi.testclient import TestClient
 
 from app import app
@@ -78,3 +79,25 @@ def test_rejects_missing_field():
     with TestClient(app) as client:
         response = client.post("/predict", json=incomplete)
     assert response.status_code == 422
+
+
+def test_predict_csv():
+    csv_text = pd.DataFrame([RECORD, {**RECORD, "ID": "TEST_2", "age": 3.0}]).to_csv(index=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/predict/csv", files={"file": ("records.csv", csv_text, "text/csv")}
+        )
+    assert response.status_code == 200
+    lines = response.text.strip().splitlines()
+    assert lines[0] == "ID,TargetF1,TargetRAUC"
+    assert len(lines) == 3
+
+
+def test_predict_csv_missing_column():
+    csv_text = pd.DataFrame([RECORD]).drop(columns=["elevation"]).to_csv(index=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/predict/csv", files={"file": ("records.csv", csv_text, "text/csv")}
+        )
+    assert response.status_code == 422
+    assert "elevation" in response.json()["detail"]
