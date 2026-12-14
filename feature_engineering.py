@@ -1,99 +1,98 @@
-import pandas as pd
+"""Build model features. Constants come from the training rows and are reused for every other frame."""
 import numpy as np
+import pandas as pd
 
-# tweak these if the data distribution looks different
-HEAT_THRESHOLD  = 35
-FROST_THRESHOLD = 0
-HEAVY_RAIN_MM   = 20
-HIGH_WIND_MS    = 10
+from config import (
+    FEATURE_COLUMNS, HEAT_THRESHOLD, FROST_THRESHOLD, HEAVY_RAIN_MM, N_LAT_LON_BINS,
+)
+
+SEASON_MAP = {12: 0, 1: 0, 2: 0, 3: 1, 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 3, 10: 3, 11: 3}
 
 
-def add_features(train, test):
-    for df in [train, test]:
+def _add_dates_and_temps(df):
+    out = df.copy()
+    out["deathdate"] = pd.to_datetime(out["deathdate"], errors="coerce")
+    out["day_of_year"] = out["deathdate"].dt.dayofyear
+    out["month"] = out["deathdate"].dt.month
+    out["year"] = out["deathdate"].dt.year
+    out["day_of_week"] = out["deathdate"].dt.dayofweek
+    out["temperature_range"] = out["max_temperature"] - out["min_temperature"]
+    out["mean_temperature"] = (out["max_temperature"] + out["min_temperature"]) / 2
+    return out
 
-        df['deathdate']   = pd.to_datetime(df['deathdate'], errors='coerce')
-        df['day_of_year'] = df['deathdate'].dt.dayofyear
-        df['month']       = df['deathdate'].dt.month
-        df['year']        = df['deathdate'].dt.year
-        df['day_of_week'] = df['deathdate'].dt.dayofweek
 
-        # month as a raw int makes dec and jan look far apart, sin/cos fixes that
-        df['month_sin']     = np.sin(2 * np.pi * df['month'] / 12)
-        df['month_cos']     = np.cos(2 * np.pi * df['month'] / 12)
-        df['day_of_yr_sin'] = np.sin(2 * np.pi * df['day_of_year'] / 365)
-        df['day_of_yr_cos'] = np.cos(2 * np.pi * df['day_of_year'] / 365)
+def _bin_index(values, edges):
+    """Bin index for each value, using edges from the training data. Values outside that range go to the first or last bin."""
+    return np.digitize(np.asarray(values), np.asarray(edges[1:-1]))
 
-        df['season'] = df['month'].map({
-            12: 0, 1: 0, 2: 0,
-             3: 1, 4: 1, 5: 1,
-             6: 2, 7: 2, 8: 2,
-             9: 3, 10: 3, 11: 3
-        })
 
-        df['temperature_range'] = df['max_temperature'] - df['min_temperature']
-        df['mean_temperature']  = (df['max_temperature'] + df['min_temperature']) / 2
+def fit_feature_state(train):
+    """Learn the constants that transform needs from the training rows."""
+    base = _add_dates_and_temps(train)
+    return {
+        "zone_categories": sorted(base["zone"].dropna().unique().tolist()),
+        "gender_categories": sorted(base["gender"].dropna().unique().tolist()),
+        "lat_edges": np.linspace(base["latitude"].min(), base["latitude"].max(),
+                                 N_LAT_LON_BINS + 1).tolist(),
+        "lon_edges": np.linspace(base["longitude"].min(), base["longitude"].max(),
+                                 N_LAT_LON_BINS + 1).tolist(),
+        "temp_range_q75": float(base["temperature_range"].quantile(0.75)),
+        "ndvi_q25": float(base["ndvi_30d"].quantile(0.25)),
+        "slope_q75": float(base["slope"].quantile(0.75)),
+        "zone_mean_temp": {k: float(v) for k, v in
+                           base.groupby("zone")["mean_temperature"].mean().items()},
+        "zone_mean_precip": {k: float(v) for k, v in
+                             base.groupby("zone")["precipitation"].mean().items()},
+        "global_mean_temp": float(base["mean_temperature"].mean()),
+        "global_mean_precip": float(base["precipitation"].mean()),
+    }
 
-        # simplified Steadman heat index — only bother if humidity is actually in the data
-        T = df['mean_temperature']
-        H = df.get('humidity', pd.Series(np.nan, index=df.index))
-        if H.notna().mean() > 0.5:
-            df['heat_index'] = (
-                -8.78469 + 1.61139*T + 2.33855*H
-                - 0.14611*T*H - 0.01230*T**2
-                - 0.01642*H**2 + 0.00221*T**2*H
-                + 0.00072*T*H**2 - 0.00000358*T**2*H**2
-            )
-            df['heat_index'] = df['heat_index'].clip(lower=df['mean_temperature'])
 
-        df['is_extreme_heat']    = (df['max_temperature'] > HEAT_THRESHOLD).astype(int)
-        df['is_frost_day']       = (df['min_temperature'] < FROST_THRESHOLD).astype(int)
-        df['is_high_temp_range'] = (df['temperature_range'] > df['temperature_range'].quantile(0.75)).astype(int)
+def transform(df, state):
+    """Build the model features for any frame from the stored constants."""
+    out = _add_dates_and_temps(df)
 
-        df['is_rainy_day']  = (df['precipitation'] > 0).astype(int)
-        df['is_heavy_rain'] = (df['precipitation'] > HEAVY_RAIN_MM).astype(int)
-        df['log_precip']    = np.log1p(df['precipitation'])
+    out["season"] = out["month"].map(SEASON_MAP)
+    out["month_sin"] = np.sin(2 * np.pi * out["month"] / 12)
+    out["month_cos"] = np.cos(2 * np.pi * out["month"] / 12)
+    out["day_of_yr_sin"] = np.sin(2 * np.pi * out["day_of_year"] / 365)
+    out["day_of_yr_cos"] = np.cos(2 * np.pi * out["day_of_year"] / 365)
 
-        if 'wind_speed' in df.columns:
-            df['is_high_wind'] = (df['wind_speed'] > HIGH_WIND_MS).astype(int)
+    out["is_extreme_heat"] = (out["max_temperature"] > HEAT_THRESHOLD).astype(int)
+    out["is_frost_day"] = (out["min_temperature"] < FROST_THRESHOLD).astype(int)
+    out["is_high_temp_range"] = (out["temperature_range"] > state["temp_range_q75"]).astype(int)
 
-        if 'humidity' in df.columns:
-            df['hot_humid'] = df['is_extreme_heat'] * df.get('humidity', 0)
-        df['hot_rainy']   = df['is_extreme_heat'] * df['is_rainy_day']
-        df['temp_season'] = df['mean_temperature'] * df['season']
+    out["is_rainy_day"] = (out["precipitation"] > 0).astype(int)
+    out["is_heavy_rain"] = (out["precipitation"] > HEAVY_RAIN_MM).astype(int)
+    out["log_precip"] = np.log1p(out["precipitation"])
+    out["hot_rainy"] = out["is_extreme_heat"] * out["is_rainy_day"]
+    out["temp_season"] = out["mean_temperature"] * out["season"]
 
-        # how different is today from the last 30 days — these columns come from climate_features.csv
-        if 'tavg_30d' in df.columns:
-            df['temp_anomaly_30d'] = df['mean_temperature'] - df['tavg_30d']
-        if 'rain_sum_30d' in df.columns:
-            df['log_rain_30d']  = np.log1p(df['rain_sum_30d'])
-            df['precip_vs_30d'] = df['precipitation'] - df['rain_sum_30d'] / 30
+    out["temp_anomaly_30d"] = out["mean_temperature"] - out["tavg_30d"]
+    out["log_rain_30d"] = np.log1p(out["rain_sum_30d"])
+    out["precip_vs_30d"] = out["precipitation"] - out["rain_sum_30d"] / 30
 
-        if 'ndvi_30d' in df.columns:
-            df['low_ndvi'] = (df['ndvi_30d'] < df['ndvi_30d'].quantile(0.25)).astype(int)
-            df['hot_dry']  = df['is_extreme_heat'] * df['low_ndvi']
+    out["low_ndvi"] = (out["ndvi_30d"] < state["ndvi_q25"]).astype(int)
+    out["hot_dry"] = out["is_extreme_heat"] * out["low_ndvi"]
 
-        if 'elevation' in df.columns:
-            df['log_elevation'] = np.log1p(df['elevation'].clip(lower=0))
-        if 'slope' in df.columns:
-            df['high_slope'] = (df['slope'] > df['slope'].quantile(0.75)).astype(int)
+    out["log_elevation"] = np.log1p(out["elevation"].clip(lower=0))
+    out["high_slope"] = (out["slope"] > state["slope_q75"]).astype(int)
 
-        # bin lat/lon into a grid instead of dropping them raw
-        if 'latitude' in df.columns and 'longitude' in df.columns:
-            df['lat_bin']        = pd.cut(df['latitude'],  bins=20, labels=False)
-            df['lon_bin']        = pd.cut(df['longitude'], bins=20, labels=False)
-            df['lat_lon_product'] = df['latitude'] * df['longitude']
+    out["lat_bin"] = _bin_index(out["latitude"], state["lat_edges"])
+    out["lon_bin"] = _bin_index(out["longitude"], state["lon_edges"])
+    out["lat_lon_product"] = out["latitude"] * out["longitude"]
 
-        if 'age' in df.columns:
-            df['is_elderly']   = (df['age'] >= 65).astype(int)
-            df['is_young']     = (df['age'] <= 5).astype(int)
-            df['elderly_heat'] = df['is_elderly'] * df['is_extreme_heat']
+    out["is_elderly"] = (out["age"] >= 65).astype(int)
+    out["is_young"] = (out["age"] <= 5).astype(int)
+    out["elderly_heat"] = out["is_elderly"] * out["is_extreme_heat"]
 
-        if 'zone' in df.columns:
-            zone_stats = df.groupby('zone')['mean_temperature'].agg(
-                zone_mean_temp='mean', zone_std_temp='std'
-            ).reset_index()
-            df = df.merge(zone_stats, on='zone', how='left')
-            df['temp_vs_zone']     = df['mean_temperature'] - df['zone_mean_temp']
-            df['precip_zone_mean'] = df.groupby('zone')['precipitation'].transform('mean')
+    zone_temp = out["zone"].map(state["zone_mean_temp"]).fillna(state["global_mean_temp"])
+    out["temp_vs_zone"] = out["mean_temperature"] - zone_temp
+    out["precip_zone_mean"] = (out["zone"].map(state["zone_mean_precip"])
+                               .fillna(state["global_mean_precip"]))
 
-    return train, test
+    out["zone"] = pd.Categorical(out["zone"], categories=state["zone_categories"])
+    out["gender"] = pd.Categorical(out["gender"], categories=state["gender_categories"])
+    out["season"] = pd.Categorical(out["season"], categories=[0, 1, 2, 3])
+
+    return out[FEATURE_COLUMNS]
