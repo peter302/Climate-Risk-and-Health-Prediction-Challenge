@@ -1,0 +1,4 @@
+data/
+submission.csv
+__pycache__/
+.venv/
